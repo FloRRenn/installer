@@ -1,4 +1,15 @@
 
+
+function is_confirm() {
+  read -r confirmed
+  if [[ "${confirmed}" == "y" || "${confirmed}" == "Y" || ${confirmed} == "" ]]; then
+    return 0
+  else
+    return 1
+  fi
+}
+
+
 function has_config() {
   key=$1
   if grep "^[ \t]*${key}=" "${CONFIG_FILE}" &>/dev/null; then
@@ -22,12 +33,19 @@ function get_config() {
   echo "${value}"
 }
 
+function get_env_value() {
+  key=$1
+  default=${2-''}
+  value="${!key}"
+  echo "${value}"
+}
+
 function get_config_or_env() {
   key=$1
   value=''
   default=${2-''}
 
-  value="${!key}"
+  value=$(get_env_value "$key")
   if [[ -z "$value" && -f "${CONFIG_FILE}" ]];then
     value=$(get_config "$key")
   fi
@@ -38,7 +56,7 @@ function get_config_or_env() {
   echo "${value}"
 }
 
-CONFIG_SAFE_EXCLUDES="DB_HOST DB_PORT DB_PASSWORD REDIS_PASSWORD VAULT_OPENBAO_TOKEN"
+CONFIG_SAFE_EXCLUDES="DB_HOST DB_PORT DB_PASSWORD REDIS_PASSWORD"
 
 function is_config_excluded() {
   local key=$1
@@ -56,19 +74,32 @@ function gen_safe_config() {
   local base_config_file=${CONFIG_FILE}
   local output_file=${CONFIG_SAFE_FILE}
   local tmp_file="${output_file}.tmp.$$"
-  local excluded
+  local line key value
 
   mkdir -p "${CONFIG_DIR}"
+  : >"${tmp_file}"
+
   if [[ -f "${base_config_file}" ]]; then
-    cp "${base_config_file}" "${tmp_file}"
-    for excluded in ${CONFIG_SAFE_EXCLUDES}; do
-      sed_in_place "/^[[:space:]]*${excluded}=/d" "${tmp_file}"
-    done
-  else
-    : >"${tmp_file}"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ -z "${line}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+      [[ "${line}" != *"="* ]] && continue
+
+      key="${line%%=*}"
+      key="${key#"${key%%[![:space:]]*}"}"
+      key="${key%"${key##*[![:space:]]}"}"
+      is_config_excluded "${key}" && continue
+
+      value="${line#*=}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      echo "${key}=${value}" >>"${tmp_file}"
+    done <"${base_config_file}"
   fi
 
-  if [[ -f "${output_file}" ]] && cmp -s "${tmp_file}" "${output_file}"; then
+  if [[ -s "${tmp_file}" ]]; then
+    sort -o "${tmp_file}" "${tmp_file}"
+  fi
+
+  if [[ -f "${output_file}" ]] && cmp -s "${tmp_file}" <(sort "${output_file}"); then
     rm -f "${tmp_file}"
     echo "${output_file}"
     return
@@ -95,6 +126,7 @@ function set_config() {
   has=$(has_config "${key}")
   if [[ ${has} == "0" ]]; then
     echo "${key}=${value}" >>"${CONFIG_FILE}"
+    gen_safe_config >/dev/null
     return
   fi
 
@@ -104,15 +136,7 @@ function set_config() {
   fi
 
   sed_in_place "s,^[ \t]*${key}=.*$,${key}=${value},g" "${CONFIG_FILE}"
-}
-
-function remove_config() {
-  key=$1
-
-  has=$(has_config "${key}")
-  if [[ ${has} == "1" ]]; then
-    sed_in_place "/^[ \t]*${key}=.*$/d" "${CONFIG_FILE}"
-  fi
+  gen_safe_config >/dev/null
 }
 
 function disable_config() {
@@ -121,6 +145,7 @@ function disable_config() {
   has=$(has_config "${key}")
   if [[ ${has} == "1" ]]; then
     sed_in_place "s,^[ \t]*${key}=.*$,# ${key}=,g" "${CONFIG_FILE}"
+    gen_safe_config >/dev/null
   fi
 }
 
@@ -198,15 +223,12 @@ function prepare_config() {
   find "${CONFIG_DIR}" -type d -exec chmod 700 {} \;
   find "${CONFIG_DIR}" -type f -exec chmod 600 {} \;
   chmod 644 "${CONFIG_DIR}/redis/redis.conf"
-  if [[ -f "${CONFIG_DIR}/openbao/server.hcl" ]]; then
-    chmod 644 "${CONFIG_DIR}/openbao/server.hcl"
-  fi
 
   if [[ "$(uname -m)" == "aarch64" ]]; then
     sed_in_place "s/# ignore-warnings ARM64-COW-BUG/ignore-warnings ARM64-COW-BUG/g" "${CONFIG_DIR}/redis/redis.conf"
   fi
 
-  gen_safe_config >/dev/null
+  gen_safe_config
 }
 
 function ensure_core_data_symlink() {

@@ -15,4 +15,4 @@ cofnig.link
 .bak
 config.link
 release/*
-.history/
+.history/.tokensave
